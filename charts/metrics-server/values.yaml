@@ -18,6 +18,8 @@ namespaceOverride: ""
 serviceAccount:
   # Specifies whether a service account should be created
   create: true
+  # Default token mounting for this service account.
+  automountToken: null
   # Annotations to add to the service account
   annotations: {}
   # The name of the service account to use.
@@ -26,6 +28,9 @@ serviceAccount:
   # The list of secrets mountable by this service account.
   # See https://kubernetes.io/docs/reference/labels-annotations-taints/#enforce-mountable-secrets
   secrets: []
+
+# Override the service account token mounting policy for the metrics-server Pod.
+automountServiceAccountToken: null
 
 rbac:
   # Specifies whether RBAC resources should be created

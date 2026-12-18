@@ -16,6 +16,8 @@
 
 ### Added
 
+- Allow the ServiceAccount and the metrics-server Pod to set independent token automount policies. See [#1956](https://github.com/kubernetes-sigs/metrics-server/pull/1956).
+
 - Add `tls.certManager.existingIssuer.group` for custom cert-manager issuer groups when `tls.certManager.existingIssuer.enabled` is `true`.
 - Add `tls.certManager.privateKey` paramaters to make them configurable ([#1885](https://github.com/kubernetes-sigs/metrics-server/pull/1885)) @Nemric
 - Add `apiService.v1.create` and `apiService.v1beta1.create` to control the creation of each APIService version independently.

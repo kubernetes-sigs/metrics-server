@@ -1,2 +1,6 @@
 args:
   - --kubelet-insecure-tls
+
+serviceAccount:
+  automountToken: false
+automountServiceAccountToken: true
