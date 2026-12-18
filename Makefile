@@ -155,10 +155,31 @@ push-helm: package-helm yq
 # Release rules
 # -------------
 
+# Prerequisite: a GPG key configured for git signing (git tag -s).
 .PHONY: release-tag
 release-tag:
-	git tag $(GIT_TAG)
-	git push origin $(GIT_TAG)
+	@printf "Enter release tag (e.g. v0.9.2): "; \
+	read tag </dev/tty; \
+	if [ -z "$$tag" ]; then \
+		echo "Release tag is required"; \
+		exit 1; \
+	fi; \
+	git tag -s "$$tag" -m "$$tag"; \
+	if git verify-tag "$$tag"; then \
+		echo "Tag $$tag verified"; \
+	else \
+		echo "Tag $$tag verification failed"; \
+		exit 1; \
+	fi; \
+	printf "Push tag $$tag to github? [y/N] "; \
+	read confirm </dev/tty; \
+	if [ "$$confirm" = "y" ] || [ "$$confirm" = "Y" ]; then \
+		echo "Pushing tag $$tag to github"; \
+		git push git@github.com:kubernetes-sigs/metrics-server.git "$$tag"; \
+	else \
+		echo "Aborted (local tag $$tag kept)"; \
+		exit 1; \
+	fi
 
 .PHONY: release-manifests
 release-manifests:
