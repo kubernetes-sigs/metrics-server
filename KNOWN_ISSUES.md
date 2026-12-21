@@ -152,7 +152,7 @@ kubectl get --raw /api/v1/nodes/$(kubectl get nodes -o json  | jq -r '.items[0].
 
 **Symptoms**
 
-When running `kubectl get pods -n kube-system` and not get running status for the metrics-server pod.
+A Metrics Server Pod can show `Running` with `0/1` in the `READY` column while its readiness probe returns HTTP 500.
 
 ```text
 NAME                                           READY   STATUS    RESTARTS   AGE
@@ -161,12 +161,42 @@ metrics-server-dbf765b9b-mhqm7                 0/1     Running   0          11m
 
 **Debugging**
 
-Please check if your metrics server reports problems to scrape node, in particular errors will include
+For the published components manifest, use `namespace=kube-system` and `deployment=metrics-server`.
+For Helm, find the release with `helm list --all-namespaces` and look up its Deployment by release label.
+Use the namespace where the Deployment runs if the chart sets `namespaceOverride`.
+
+```sh
+namespace=observability
+release=resource-metrics
+kubectl -n "$namespace" get deployments -l "app.kubernetes.io/instance=$release"
+```
+
+Set `deployment` to the name in that output, for example `resource-metrics-metrics-server`.
+Check readiness and read the logs from the selected Deployment.
+
+```sh
+kubectl -n "$namespace" get deployment "$deployment"
+kubectl -n "$namespace" logs "deployment/$deployment" -c metrics-server --all-pods=true --tail=100
+```
+
+The `metric-storage-ready` check waits for enough samples to serve both node and pod metrics.
+If it keeps reporting `no metrics to serve` after several scrape intervals, look for a scrape failure in the same logs.
 
 ```text
 "Failed to scrape node" err="Get "https://192.168.65.4:10250/metrics/resource\": context deadline exceeded" node="docker-desktop"
 "Failed probe" probe="metric-storage-ready" err="no metrics to serve"
 ```
+
+Use the node name from the scrape error to inspect its advertised addresses and query the kubelet through the API server.
+
+```sh
+node=worker-1
+kubectl get node "$node" -o wide
+kubectl get --raw "/api/v1/nodes/$node/proxy/metrics/resource"
+```
+
+A successful proxy request confirms that the API server can reach the kubelet and that the endpoint responds.
+Use the address and port in the scrape error to check the separate connection from Metrics Server to that kubelet.
 
 **Known Causes**
 
@@ -177,6 +207,20 @@ metrics-server scrape kubelet `/metrics/resource` or `/stats/summary` endpoint t
 - Please check the network status in the environment. Make sure that metrics-server can access kubelet's `/metrics/resource` (metrics-server v0.6.x and later) or `stats/summary` (metrics-server v0.5.x and earlier) endpoint normally.
 
 - Some Docker Desktop on Apple M1 environments may take more than 30s to access the kubelet `/metrics/resource` endpoint. If this is the case, please report to the repo `docker/for-mac`.
+
+**Verify recovery**
+
+Once the Deployment is ready, check that the Metrics API reports `Available=True` and returns metrics.
+
+```sh
+kubectl get apiservice v1beta1.metrics.k8s.io
+kubectl top nodes
+kubectl top pods -n "$namespace"
+```
+
+If the Deployment is ready but the APIService is unavailable, inspect the APIService condition with
+`kubectl describe apiservice v1beta1.metrics.k8s.io` and check the
+[control plane to Metrics Server connection](README.md#requirements).
 
 ## HPA is unable to get resource utilization
 
