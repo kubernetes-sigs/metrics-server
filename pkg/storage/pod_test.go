@@ -173,7 +173,7 @@ var _ = Describe("Pod storage", func() {
 			},
 		}}))
 	})
-	It("should return pod empty metrics if decreased data point reported", func() {
+	It("should not return pod if decreased data point reported", func() {
 		s := NewStorage(60 * time.Second)
 		containerStart := time.Now()
 		podRef := apitypes.NamespacedName{Name: "pod1", Namespace: "ns1"}
@@ -185,10 +185,60 @@ var _ = Describe("Pod storage", func() {
 		s.Store(podMetricsBatch(podMetrics(podRef, containerMetricsPoint{"container1", newMetricsPoint(containerStart, containerStart.Add(120*time.Second), 10*CoreSecond, 4*MiByte)})))
 
 		By("should get empty metrics when cpu metrics decrease")
+		checkPodResponseEmpty(s, podRef)
+	})
+	It("should not return partial pod metrics if usage of one container cannot be calculated", func() {
+		s := NewStorage(60 * time.Second)
+		containerStart := time.Now()
+		podRef := apitypes.NamespacedName{Name: "pod1", Namespace: "ns1"}
+
+		By("storing first batch")
+		s.Store(podMetricsBatch(podMetrics(podRef,
+			containerMetricsPoint{"container1", newMetricsPoint(containerStart, containerStart.Add(110*time.Second), 20*CoreSecond, 4*MiByte)},
+			containerMetricsPoint{"container2", newMetricsPoint(containerStart, containerStart.Add(110*time.Second), 1*CoreSecond, 4*MiByte)},
+		)))
+
+		By("storing second batch with decreased CPU usage of container1")
+		s.Store(podMetricsBatch(podMetrics(podRef,
+			containerMetricsPoint{"container1", newMetricsPoint(containerStart, containerStart.Add(120*time.Second), 10*CoreSecond, 4*MiByte)},
+			containerMetricsPoint{"container2", newMetricsPoint(containerStart, containerStart.Add(120*time.Second), 6*CoreSecond, 4*MiByte)},
+		)))
+
+		By("should get empty metrics instead of only container2")
+		checkPodResponseEmpty(s, podRef)
+	})
+	It("should not report zero usage for container without previous point if its metric point is repeated", func() {
+		s := NewStorage(60 * time.Second)
+		start := time.Now()
+		podRef := apitypes.NamespacedName{Name: "pod1", Namespace: "ns1"}
+		container2Start := start.Add(115 * time.Second)
+
+		By("storing first batch with only container1")
+		s.Store(podMetricsBatch(podMetrics(podRef,
+			containerMetricsPoint{"container1", newMetricsPoint(start, start.Add(110*time.Second), 1*CoreSecond, 4*MiByte)},
+		)))
+
+		By("storing second batch with container2 started less than 10s ago")
+		batch := podMetricsBatch(podMetrics(podRef,
+			containerMetricsPoint{"container1", newMetricsPoint(start, start.Add(120*time.Second), 6*CoreSecond, 4*MiByte)},
+			containerMetricsPoint{"container2", newMetricsPoint(container2Start, start.Add(120*time.Second), 5*CoreSecond, 4*MiByte)},
+		))
+		s.Store(batch)
+		checkPodResponseEmpty(s, podRef)
+
+		By("storing third batch with exactly same metrics")
+		s.Store(batch)
+		checkPodResponseEmpty(s, podRef)
+
+		By("storing fourth batch with new metrics")
+		s.Store(podMetricsBatch(podMetrics(podRef,
+			containerMetricsPoint{"container1", newMetricsPoint(start, start.Add(180*time.Second), 12*CoreSecond, 4*MiByte)},
+			containerMetricsPoint{"container2", newMetricsPoint(container2Start, start.Add(180*time.Second), 65*CoreSecond, 4*MiByte)},
+		)))
 		ms, err := s.GetPodMetrics(&metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: podRef.Name, Namespace: podRef.Namespace}})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ms).To(HaveLen(1))
-		Expect(ms[0].Containers).To(HaveLen(0))
+		Expect(ms[0].Containers).To(HaveLen(2))
 	})
 	It("should handle pod metrics older than prev", func() {
 		s := NewStorage(60 * time.Second)

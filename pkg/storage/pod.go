@@ -62,17 +62,19 @@ func (s *podStorage) GetMetrics(pods ...*metav1.PartialObjectMetadata) ([]metric
 			cms              = make([]metrics.ContainerMetrics, 0, len(lastPod.Containers))
 			earliestTimeInfo api.TimeInfo
 		)
-		allContainersPresent := true
+		allContainersValid := true
 		for container, lastContainer := range lastPod.Containers {
 			prevContainer, found := prevPod.Containers[container]
 			if !found {
-				allContainersPresent = false
+				allContainersValid = false
 				break
 			}
 			usage, ti, err := resourceUsage(lastContainer, prevContainer)
 			if err != nil {
-				klog.ErrorS(err, "Skipping container usage metric", "container", container, "pod", klog.KRef(pod.Namespace, pod.Name))
-				continue
+				// Don't return partial pod metrics, they would under-report the usage of the pod.
+				klog.ErrorS(err, "Skipping pod usage metric", "container", container, "pod", klog.KRef(pod.Namespace, pod.Name))
+				allContainersValid = false
+				break
 			}
 			cms = append(cms, metrics.ContainerMetrics{
 				Name:  container,
@@ -82,7 +84,7 @@ func (s *podStorage) GetMetrics(pods ...*metav1.PartialObjectMetadata) ([]metric
 				earliestTimeInfo = ti
 			}
 		}
-		if allContainersPresent {
+		if allContainersValid {
 			results = append(results, metrics.PodMetrics{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              pod.Name,
@@ -130,15 +132,15 @@ func (s *podStorage) Store(newPods *MetricsBatch) {
 					if newPoint.Timestamp.After(lastContainer.Timestamp) {
 						// Move stored point to previous
 						newPrevPod.Containers[containerName] = lastContainer
-					} else if prevPod, found := s.prev[podRef]; found {
-						if prevPod.Containers[containerName].Timestamp.Before(newPoint.Timestamp) {
+					} else if prevContainer, found := s.prev[podRef].Containers[containerName]; found {
+						if prevContainer.Timestamp.Before(newPoint.Timestamp) {
 							// Keep previous point
-							newPrevPod.Containers[containerName] = prevPod.Containers[containerName]
+							newPrevPod.Containers[containerName] = prevContainer
 						} else {
 							klog.V(2).InfoS("Found new containerName metrics point is older than stored previous , drop previous",
 								"containerName", containerName,
 								"pod", klog.KRef(podRef.Namespace, podRef.Name),
-								"previousTimestamp", prevPod.Containers[containerName].Timestamp,
+								"previousTimestamp", prevContainer.Timestamp,
 								"timestamp", newPoint.Timestamp)
 						}
 					}
@@ -151,7 +153,7 @@ func (s *podStorage) Store(newPods *MetricsBatch) {
 		}
 		lastPods[podRef] = newLastPod
 
-		// Only count containers for which metrics can be returned.
+		// Only count containers with a previous point, which is required to return metrics.
 		containerCount += containerPoints
 	}
 	s.last = lastPods
