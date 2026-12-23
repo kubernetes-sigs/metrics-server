@@ -17,11 +17,10 @@ package resource
 import (
 	"bytes"
 	"fmt"
-	"io"
+	"strconv"
+	"strings"
 	"time"
-
-	"github.com/prometheus/prometheus/model/textparse"
-	"github.com/prometheus/prometheus/model/timestamp"
+	"unicode/utf8"
 
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -29,14 +28,17 @@ import (
 	"sigs.k8s.io/metrics-server/pkg/storage"
 )
 
-var (
-	nodeCPUUsageMetricName       = []byte("node_cpu_usage_seconds_total")
-	nodeMemUsageMetricName       = []byte("node_memory_working_set_bytes")
-	containerCPUUsageMetricName  = []byte("container_cpu_usage_seconds_total")
-	containerMemUsageMetricName  = []byte("container_memory_working_set_bytes")
-	containerStartTimeMetricName = []byte("container_start_time_seconds")
+const (
+	nodeCPUUsageMetricName       = "node_cpu_usage_seconds_total"
+	nodeMemUsageMetricName       = "node_memory_working_set_bytes"
+	containerCPUUsageMetricName  = "container_cpu_usage_seconds_total"
+	containerMemUsageMetricName  = "container_memory_working_set_bytes"
+	containerStartTimeMetricName = "container_start_time_seconds"
 )
 
+// decodeBatch parses a kubelet resource metrics response in the Prometheus text
+// format. The metrics listed above are extracted, all other samples are only
+// validated, so that a response in a different format is reported as an error.
 func decodeBatch(b []byte, defaultTime time.Time, nodeName string) (*storage.MetricsBatch, error) {
 	res := &storage.MetricsBatch{
 		Nodes: make(map[string]storage.MetricsPoint),
@@ -44,45 +46,53 @@ func decodeBatch(b []byte, defaultTime time.Time, nodeName string) (*storage.Met
 	}
 	node := &storage.MetricsPoint{}
 	pods := make(map[apitypes.NamespacedName]storage.PodMetricsPoint)
-	parser, err := textparse.New(b, "text/plain", nil, textparse.ParserOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize Prometheus parser: %w", err)
-	}
-	var (
-		defaultTimestamp = timestamp.FromTime(defaultTime)
-		et               textparse.Entry
-	)
-	for {
-		if et, err = parser.Next(); err != nil {
-			if err == io.EOF {
-				break
-			} else {
-				return nil, fmt.Errorf("failed parsing metrics: %w", err)
+	defaultTimestamp := defaultTime.UnixMilli()
+	for lineNo := 1; len(b) > 0; lineNo++ {
+		var line []byte
+		line, b, _ = bytes.Cut(b, []byte{'\n'})
+		line = bytes.TrimLeft(line, " \t")
+		if len(line) == 0 || line[0] == '#' {
+			continue
+		}
+		end := bytes.IndexAny(line, "{ \t")
+		if end < 0 {
+			end = len(line)
+		}
+		name := line[:end]
+		// The name is empty if it is quoted and part of the label set.
+		if len(name) > 0 && !isValidName(name, true) {
+			return nil, fmt.Errorf("failed parsing metrics: line %d: invalid metric name %q", lineNo, name)
+		}
+		labels, rest, err := parseLabels(line[end:], len(name) > 0)
+		if err != nil {
+			return nil, fmt.Errorf("failed parsing metrics: line %d: %w", lineNo, err)
+		}
+		value, timestamp, err := parseSample(rest, defaultTimestamp)
+		if err != nil {
+			return nil, fmt.Errorf("failed parsing metrics: line %d: %w", lineNo, err)
+		}
+		switch string(name) {
+		case nodeCPUUsageMetricName:
+			parseNodeCPUUsageMetrics(timestamp, value, node)
+		case nodeMemUsageMetricName:
+			parseNodeMemUsageMetrics(timestamp, value, node)
+		case containerCPUUsageMetricName, containerMemUsageMetricName, containerStartTimeMetricName:
+			// Samples that don't belong to a container, like the ones cAdvisor reports for
+			// the whole pod with an empty container label, must not be counted as one.
+			if len(labels.container) == 0 || len(labels.pod) == 0 || len(labels.namespace) == 0 {
+				klog.V(1).InfoS("Skipping container metric with missing or empty labels", "node", nodeName, "metric", string(name), "namespace", string(labels.namespace), "pod", string(labels.pod))
+				continue
 			}
-		}
-		if et != textparse.EntrySeries {
-			continue
-		}
-		timeseries, maybeTimestamp, value := parser.Series()
-		if maybeTimestamp == nil {
-			maybeTimestamp = &defaultTimestamp
-		}
-		switch {
-		case timeseriesMatchesName(timeseries, nodeCPUUsageMetricName):
-			parseNodeCPUUsageMetrics(*maybeTimestamp, value, node)
-		case timeseriesMatchesName(timeseries, nodeMemUsageMetricName):
-			parseNodeMemUsageMetrics(*maybeTimestamp, value, node)
-		case timeseriesMatchesName(timeseries, containerCPUUsageMetricName):
-			namespaceName, containerName := parseContainerLabels(timeseries[len(containerCPUUsageMetricName):])
-			parseContainerCPUMetrics(namespaceName, containerName, *maybeTimestamp, value, pods)
-		case timeseriesMatchesName(timeseries, containerMemUsageMetricName):
-			namespaceName, containerName := parseContainerLabels(timeseries[len(containerMemUsageMetricName):])
-			parseContainerMemMetrics(namespaceName, containerName, *maybeTimestamp, value, pods)
-		case timeseriesMatchesName(timeseries, containerStartTimeMetricName):
-			namespaceName, containerName := parseContainerLabels(timeseries[len(containerStartTimeMetricName):])
-			parseContainerStartTimeMetrics(namespaceName, containerName, *maybeTimestamp, value, pods)
-		default:
-			continue
+			podRef := apitypes.NamespacedName{Namespace: unescapeLabelValue(labels.namespace), Name: unescapeLabelValue(labels.pod)}
+			containerName := unescapeLabelValue(labels.container)
+			switch string(name) {
+			case containerCPUUsageMetricName:
+				parseContainerCPUMetrics(podRef, containerName, timestamp, value, pods)
+			case containerMemUsageMetricName:
+				parseContainerMemMetrics(podRef, containerName, timestamp, value, pods)
+			case containerStartTimeMetricName:
+				parseContainerStartTimeMetrics(podRef, containerName, timestamp, value, pods)
+			}
 		}
 	}
 
@@ -110,12 +120,35 @@ func decodeBatch(b []byte, defaultTime time.Time, nodeName string) (*storage.Met
 	return res, nil
 }
 
-func timeseriesMatchesName(ts, name []byte) bool {
-	return bytes.HasPrefix(ts, name) && (len(ts) == len(name) || ts[len(name)] == '{')
+// parseSample parses the value and the optional timestamp in milliseconds that
+// follow the metric name and labels.
+func parseSample(b []byte, defaultTimestamp int64) (value float64, timestamp int64, err error) {
+	b = bytes.Trim(b, " \t")
+	end := bytes.IndexAny(b, " \t")
+	if end < 0 {
+		end = len(b)
+	}
+	// ParseFloat accepts hexadecimal floats and underscores, the text format does not.
+	if bytes.ContainsAny(b[:end], "pP_") {
+		return 0, 0, fmt.Errorf("invalid value %q", b[:end])
+	}
+	if value, err = strconv.ParseFloat(string(b[:end]), 64); err != nil {
+		return 0, 0, err
+	}
+	b = bytes.TrimLeft(b[end:], " \t")
+	if len(b) == 0 {
+		return value, defaultTimestamp, nil
+	}
+	// Signs are not allowed, 63 bits ensure that the result fits into an int64.
+	unsigned, err := strconv.ParseUint(string(b), 10, 63)
+	if err != nil {
+		return 0, 0, err
+	}
+	return value, int64(unsigned), nil
 }
 
 func parseNodeCPUUsageMetrics(timestamp int64, value float64, node *storage.MetricsPoint) {
-	// unit of node_cpu_usage_seconds_total is second, need to convert 	i = bytes.Index(labels, podNameTag)
+	// unit of node_cpu_usage_seconds_total is second, need to convert to nanosecond
 	node.CumulativeCPUUsed = uint64(value * 1e9)
 	// unit of timestamp is millisecond, need to convert to nanosecond
 	node.Timestamp = time.Unix(0, timestamp*1e6)
@@ -176,23 +209,106 @@ func parseContainerStartTimeMetrics(namespaceName apitypes.NamespacedName, conta
 	pods[namespaceName].Containers[containerName] = containerMetrics
 }
 
-var (
-	containerNameTag = []byte(`container="`)
-	podNameTag       = []byte(`pod="`)
-	namespaceTag     = []byte(`namespace="`)
-)
+// labelValueUnescaper replaces the escape sequences defined by the text format.
+var labelValueUnescaper = strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\n`, "\n")
 
-func parseContainerLabels(labels []byte) (namespaceName apitypes.NamespacedName, containerName string) {
-	i := bytes.Index(labels, containerNameTag) + len(containerNameTag)
-	j := bytes.IndexByte(labels[i:], '"')
-	containerName = string(labels[i : i+j])
-	i = bytes.Index(labels, podNameTag) + len(podNameTag)
-	j = bytes.IndexByte(labels[i:], '"')
-	namespaceName.Name = string(labels[i : i+j])
-	i = bytes.Index(labels, namespaceTag) + len(namespaceTag)
-	j = bytes.IndexByte(labels[i:], '"')
-	namespaceName.Namespace = string(labels[i : i+j])
-	return namespaceName, containerName
+func unescapeLabelValue(value []byte) string {
+	if bytes.IndexByte(value, '\\') < 0 {
+		return string(value)
+	}
+	return labelValueUnescaper.Replace(string(value))
+}
+
+// cutQuoted returns the content of the quoted string at the start of b, without
+// unescaping it, and what follows after the closing quote and optional whitespace.
+func cutQuoted(b []byte) (content, rest []byte, ok bool) {
+	if len(b) == 0 || b[0] != '"' {
+		return nil, nil, false
+	}
+	for i := 1; i < len(b); i++ {
+		switch b[i] {
+		case '\\':
+			i++
+		case '"':
+			return b[1:i], bytes.TrimLeft(b[i+1:], " \t"), true
+		}
+	}
+	return nil, nil, false
+}
+
+// isValidName checks if name is a valid unquoted label name or, if allowColon is
+// set, a valid unquoted metric name.
+func isValidName(name []byte, allowColon bool) bool {
+	for i, c := range name {
+		isLetter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == ':' && allowColon
+		if !isLetter && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return len(name) > 0
+}
+
+// containerLabels contains the escaped values of the labels identifying a container.
+type containerLabels struct {
+	namespace, pod, container []byte
+}
+
+// parseLabels parses an optional label set and returns the labels identifying a
+// container, together with the remainder of the line. If the metric name didn't
+// precede the label set (hasName is false), the label set has to contain it.
+func parseLabels(b []byte, hasName bool) (labels containerLabels, rest []byte, err error) {
+	b = bytes.TrimLeft(b, " \t")
+	if len(b) == 0 || b[0] != '{' {
+		return labels, b, nil
+	}
+	b = b[1:]
+	for {
+		b = bytes.TrimLeft(b, " \t")
+		if len(b) > 0 && b[0] == '}' {
+			if !hasName {
+				return labels, nil, fmt.Errorf("missing metric name")
+			}
+			return labels, b[1:], nil
+		}
+		var name, value []byte
+		var ok bool
+		quoted := len(b) > 0 && b[0] == '"'
+		if quoted {
+			if name, b, ok = cutQuoted(b); !ok {
+				return labels, nil, fmt.Errorf("unterminated label name")
+			}
+		} else {
+			end := bytes.IndexAny(b, "= \t")
+			if end < 0 || !isValidName(b[:end], false) {
+				return labels, nil, fmt.Errorf("invalid label name")
+			}
+			name, b = b[:end], bytes.TrimLeft(b[end:], " \t")
+		}
+		switch {
+		case len(b) > 0 && b[0] == '=':
+			if value, b, ok = cutQuoted(bytes.TrimLeft(b[1:], " \t")); !ok || !utf8.Valid(value) {
+				return labels, nil, fmt.Errorf("invalid value of label %q", name)
+			}
+			switch string(name) {
+			case "container":
+				labels.container = value
+			case "pod":
+				labels.pod = value
+			case "namespace":
+				labels.namespace = value
+			}
+		case quoted && !hasName:
+			// A quoted name without value is the metric name. None of the metrics we need is quoted.
+			hasName = true
+		default:
+			return labels, nil, fmt.Errorf("expected '=' after label name %q", name)
+		}
+		if len(b) > 0 && b[0] == ',' {
+			b = b[1:]
+		} else if len(b) == 0 || b[0] != '}' {
+			return labels, nil, fmt.Errorf("expected ',' or '}' after label %q", name)
+		}
+	}
 }
 
 func checkContainerMetrics(podMetric storage.PodMetricsPoint) map[string]storage.MetricsPoint {
