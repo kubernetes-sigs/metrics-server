@@ -169,6 +169,14 @@ func (o Options) ApiserverConfig() (*genericapiserver.Config, error) {
 		return nil, err
 	}
 
+	// Only apply the profiling options. Priority and fairness isn't supported, it requires
+	// a client and permissions for the flowcontrol API that metrics-server doesn't have.
+	features := *o.Features
+	features.EnablePriorityAndFairness = false
+	if err := features.ApplyTo(serverConfig, nil, nil); err != nil {
+		return nil, err
+	}
+
 	versionGet := version.Get()
 	// enable OpenAPI schemas
 	serverConfig.OpenAPIConfig = genericapiserver.DefaultOpenAPIConfig(generatedopenapi.GetOpenAPIDefinitions, openapinamer.NewDefinitionNamer(api.Scheme))
