@@ -37,6 +37,10 @@ import (
 const (
 	// AnnotationResourceMetricsPath is the annotation used to specify the path to the resource metrics endpoint.
 	AnnotationResourceMetricsPath = "metrics.k8s.io/resource-metrics-path"
+
+	// maxResponseSize is the maximum size of a (decompressed) metrics response in bytes.
+	// A container takes roughly 0.5KiB, so this is far beyond what a node is expected to return.
+	maxResponseSize = 10 * 1024 * 1024
 )
 
 type kubeletClient struct {
@@ -124,9 +128,13 @@ func (kc *kubeletClient) getMetrics(ctx context.Context, url, nodeName string) (
 	}()
 	buf := bytes.NewBuffer(b)
 	buf.Reset()
-	_, err = io.Copy(buf, response.Body)
+	// Read one byte more than allowed to detect responses exceeding the limit.
+	_, err = io.Copy(buf, io.LimitReader(response.Body, maxResponseSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body - %v", err)
+	}
+	if buf.Len() > maxResponseSize {
+		return nil, fmt.Errorf("response body exceeds the limit of %d bytes", maxResponseSize)
 	}
 	b = buf.Bytes()
 	ms, err := decodeBatch(b, requestTime, nodeName)

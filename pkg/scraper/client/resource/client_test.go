@@ -166,6 +166,36 @@ node_memory_working_set_bytes 1 1633253809720
 		}
 	})
 
+	t.Run("limits response size", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			size      int
+			wantError bool
+		}{
+			{name: "at limit", size: maxResponseSize},
+			{name: "over limit", size: maxResponseSize + 1, wantError: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				padding := "#" + strings.Repeat("x", tc.size-len(minimalResourceResponse)-1)
+				host, port := startMetricsServer(t, func(w http.ResponseWriter, r *http.Request) {
+					_, _ = w.Write([]byte(padding + minimalResourceResponse))
+				})
+
+				c := newClient(http.DefaultClient, resolver, port, "http", false)
+				ms, err := c.GetMetrics(ctx, nodeWithAddress("node1", host, 0, nil))
+				if (err != nil) != tc.wantError {
+					t.Fatalf("GetMetrics() error = %v, wantError %v", err, tc.wantError)
+				}
+				if tc.wantError && !strings.Contains(err.Error(), "exceeds the limit") {
+					t.Fatalf("GetMetrics() error = %q, want response size error", err)
+				}
+				if !tc.wantError && len(ms.Nodes) != 1 {
+					t.Fatalf("GetMetrics() returned %d nodes, want 1", len(ms.Nodes))
+				}
+			})
+		}
+	})
+
 	t.Run("returns error on non-200 response", func(t *testing.T) {
 		host, port := startMetricsServer(t, func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
