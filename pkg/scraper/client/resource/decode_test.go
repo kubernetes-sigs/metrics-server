@@ -252,6 +252,170 @@ node_memory_working_set_bytes 1.616273408e+09 1633253809999
 			},
 		},
 		{
+			name: "Missing newline at end of input",
+			input: `node_cpu_usage_seconds_total 357.35491 1633253809720
+node_memory_working_set_bytes 1.616273408e+09 1633253809720`,
+			expectMetrics: &storage.MetricsBatch{
+				Nodes: map[string]storage.MetricsPoint{
+					"node1": {
+						Timestamp:         time.Date(2021, 10, 3, 9, 36, 49, 720000000, time.UTC),
+						CumulativeCPUUsed: 357354910000,
+						MemoryUsage:       1616273408,
+					},
+				},
+				Pods: map[apitypes.NamespacedName]storage.PodMetricsPoint{},
+			},
+		},
+		{
+			name: "Container metrics without labels are skipped",
+			input: `container_cpu_usage_seconds_total 1
+container_memory_working_set_bytes 1
+container_start_time_seconds{} 1
+`,
+			expectMetrics: &emptyMetrics,
+		},
+		{
+			name: "Container metrics without container label are skipped",
+			input: `container_cpu_usage_seconds_total{namespace="b",pod="c"} 1
+container_memory_working_set_bytes{namespace="b",pod="c"} 1
+`,
+			expectMetrics: &emptyMetrics,
+		},
+		{
+			name: "Container metrics without pod label are skipped",
+			input: `container_cpu_usage_seconds_total{container="a",namespace="b"} 1
+container_memory_working_set_bytes{container="a",namespace="b"} 1
+`,
+			expectMetrics: &emptyMetrics,
+		},
+		{
+			name: "Container metrics without namespace label are skipped",
+			input: `container_cpu_usage_seconds_total{container="a",pod="c"} 1
+container_memory_working_set_bytes{container="a",pod="c"} 1
+`,
+			expectMetrics: &emptyMetrics,
+		},
+		{
+			name: "Unterminated label value",
+			input: `container_cpu_usage_seconds_total{container="a
+`,
+			wantError: true,
+		},
+		{
+			name: "Unterminated label set",
+			input: `container_cpu_usage_seconds_total{container="a"
+`,
+			wantError: true,
+		},
+		{
+			name:      "Invalid UTF-8 label value",
+			input:     "container_cpu_usage_seconds_total{container=\"\xa3\",namespace=\"b\",pod=\"c\"} 1\n",
+			wantError: true,
+		},
+		{
+			name:      "Signed timestamp",
+			input:     "node_cpu_usage_seconds_total 1 +5\n",
+			wantError: true,
+		},
+		{
+			name:      "HTML response",
+			input:     `<html><body>login</body></html>`,
+			wantError: true,
+		},
+		{
+			name:      "JSON response",
+			input:     `{"error":"unauthorized"}`,
+			wantError: true,
+		},
+		{
+			name:      "Plain text response",
+			input:     `not found`,
+			wantError: true,
+		},
+		{
+			name:      "Malformed unused metric",
+			input:     `scrape_error{`,
+			wantError: true,
+		},
+		{
+			name:      "Invalid metric name",
+			input:     `node-cpu 1`,
+			wantError: true,
+		},
+		{
+			name:      "Label name with space",
+			input:     `container_cpu_usage_seconds_total{junk container="a",namespace="b",pod="c"} 1`,
+			wantError: true,
+		},
+		{
+			name:      "Leading comma in label set",
+			input:     `container_cpu_usage_seconds_total{,container="a",namespace="b",pod="c"} 1`,
+			wantError: true,
+		},
+		{
+			name:      "Missing metric name",
+			input:     `{} 1`,
+			wantError: true,
+		},
+		{
+			name:      "Two metric names",
+			input:     `a{"b"} 1`,
+			wantError: true,
+		},
+		{
+			name: "Quoted names and unknown escapes are supported",
+			input: `{"quoted.name",label="a"} 1
+container_cpu_usage_seconds_total{"x=y"="1",container="a\d",namespace="b",pod="c"} 2 1633253812125
+container_memory_working_set_bytes{container="a\d",namespace="b",pod="c"} 3 1633253812125
+`,
+			expectMetrics: &storage.MetricsBatch{
+				Nodes: map[string]storage.MetricsPoint{},
+				Pods: map[apitypes.NamespacedName]storage.PodMetricsPoint{
+					{Name: "c", Namespace: "b"}: {
+						Containers: map[string]storage.MetricsPoint{
+							`a\d`: {
+								Timestamp:         time.Date(2021, 10, 3, 9, 36, 52, 125000000, time.UTC),
+								CumulativeCPUUsed: 2000000000,
+								MemoryUsage:       3,
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "Invalid value",
+			input: `node_cpu_usage_seconds_total abc
+`,
+			wantError: true,
+		},
+		{
+			name: "Missing value",
+			input: `node_cpu_usage_seconds_total
+`,
+			wantError: true,
+		},
+		{
+			name: "Label order, whitespace, escapes and separators in label values",
+			input: `container_cpu_usage_seconds_total{ pod="c" , extra="},= \\\"" , namespace="b", container="a", }	2	1633253812125
+container_memory_working_set_bytes{pod="c",namespace="b",container="a"} 3 1633253812125
+`,
+			expectMetrics: &storage.MetricsBatch{
+				Nodes: map[string]storage.MetricsPoint{},
+				Pods: map[apitypes.NamespacedName]storage.PodMetricsPoint{
+					{Name: "c", Namespace: "b"}: {
+						Containers: map[string]storage.MetricsPoint{
+							"a": {
+								Timestamp:         time.Date(2021, 10, 3, 9, 36, 52, 125000000, time.UTC),
+								CumulativeCPUUsed: 2000000000,
+								MemoryUsage:       3,
+							},
+						},
+					},
+				},
+			},
+		},
+		{
 			name: "Containing an incorrect timestamp",
 			input: `
 # HELP container_start_time_seconds [ALPHA] Start time of the container since unix epoch in seconds
